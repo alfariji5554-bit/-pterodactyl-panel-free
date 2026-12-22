@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useState, use } from "react";
+import { useEffect, useState, use, useRef } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import JSZip from "jszip";
+import gsap from "gsap";
 
 type Server = {
   id: string;
@@ -32,31 +33,43 @@ type RuntimeLog = {
   created_at: string;
 };
 
-export default function ServerDetailPage({
-  params,
-}: {
-  params: Promise<{ id: string }>;
-}) {
-  const { id } = use(params);
+type Tab = "console" | "files" | "startup" | "settings" | "network" | "backups" | "activity";
 
+function Gauge({ label, value, max, unit, color }: { label: string; value: number; max: number; unit: string; color: string }) {
+  const pct = Math.min(100, Math.round((value / Math.max(max, 1)) * 100));
+  return (
+    <div className="neo-card p-4">
+      <div className="flex justify-between text-xs font-bold mb-2">
+        <span className="text-panel-muted uppercase tracking-wide">{label}</span>
+        <span className={color}>{value}{unit} / {max}{unit}</span>
+      </div>
+      <div className="h-3 bg-panel-bg border-2 border-panel-border rounded-full overflow-hidden">
+        <div className={`h-full ${color.replace("text-", "bg-")} transition-all duration-500`} style={{ width: `${pct}%` }} />
+      </div>
+      <div className="text-right text-[10px] text-panel-muted mt-1 font-mono">{pct}%</div>
+    </div>
+  );
+}
+
+export default function ServerDetailPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = use(params);
   const [server, setServer] = useState<Server | null>(null);
   const [files, setFiles] = useState<FileRow[]>([]);
-  const [tab, setTab] = useState<"console" | "files" | "startup">("console");
+  const [tab, setTab] = useState<Tab>("console");
   const [startup, setStartup] = useState("node index.js");
-
-  // Log aktivitas UI panel, misalnya upload dan tombol Start/Stop.
   const [logs, setLogs] = useState<string[]>([]);
-
-  // Log proses runtime yang diambil dari API dan Supabase.
   const [runtimeLogs, setRuntimeLogs] = useState<RuntimeLog[]>([]);
   const [runtimeLogError, setRuntimeLogError] = useState<string | null>(null);
   const [runtimeLogLoading, setRuntimeLogLoading] = useState(true);
-
   const [runUrl, setRunUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
-  const [menuOpen, setMenuOpen] = useState<string | null>(null);
-
+  const [currentPath, setCurrentPath] = useState("/");
+  const [cmd, setCmd] = useState("");
+  const [mem, setMem] = useState(1024);
+  const [disk, setDisk] = useState(5120);
+  const [cpu, setCpu] = useState(100);
+  const consoleEnd = useRef<HTMLDivElement>(null);
   const router = useRouter();
   const supabase = createClient();
 
@@ -66,314 +79,160 @@ export default function ServerDetailPage({
   }
 
   async function load() {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (!user) {
-      router.push("/");
-      return;
-    }
-
-    const { data: s, error } = await supabase
-      .from("servers")
-      .select("*")
-      .eq("id", id)
-      .single();
-
-    if (error || !s) {
-      router.push("/dashboard/servers");
-      return;
-    }
-
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) { router.push("/"); return; }
+    const { data: s, error } = await supabase.from("servers").select("*").eq("id", id).single();
+    if (error || !s) { router.push("/dashboard/servers"); return; }
     setServer(s);
     setStartup(s.startup_command || "node index.js");
-
-    const { data: f } = await supabase
-      .from("server_files")
-      .select("id, path, name, is_directory, size_bytes, storage_path")
-      .eq("server_id", id)
-      .order("name");
-
+    setMem(s.memory_mb); setDisk(s.disk_mb); setCpu(Number(s.cpu_percent));
+    const { data: f } = await supabase.from("server_files").select("id, path, name, is_directory, size_bytes, storage_path").eq("server_id", id).order("name");
     setFiles(f || []);
     setLoading(false);
   }
 
-  // Muat informasi server dan polling status runtime.
   useEffect(() => {
     let active = true;
-
-    async function loadServer() {
-      await load();
-    }
-
-    void loadServer();
-
+    void load();
     const timer = window.setInterval(async () => {
       try {
-        const response = await fetch(
-          `/api/runtime/status?serverId=${encodeURIComponent(id)}`,
-          { cache: "no-store" }
-        );
-
+        const response = await fetch(`/api/runtime/status?serverId=${encodeURIComponent(id)}`, { cache: "no-store" });
         if (!response.ok || !active) return;
-
         const result = await response.json();
-
-        if (result.status) {
-          setServer((current) =>
-            current ? { ...current, status: result.status } : current
-          );
-        }
-
-        if (result.runUrl) {
-          setRunUrl(result.runUrl);
-        }
-      } catch {
-        // Status polling bersifat best-effort.
-      }
-    }, 10000);
-
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
+        if (result.status) setServer((c) => (c ? { ...c, status: result.status } : c));
+        if (result.runUrl) setRunUrl(result.runUrl);
+      } catch {}
+    }, 8000);
+    return () => { active = false; window.clearInterval(timer); };
   }, [id]);
 
-  // Ambil log runtime baru setiap 3 detik.
   useEffect(() => {
-    let active = true;
-    let lastId = 0;
-    let polling = false;
-
-    setRuntimeLogs([]);
-    setRuntimeLogError(null);
-    setRuntimeLogLoading(true);
-
-    async function pollRuntimeLogs() {
+    let active = true, lastId = 0, polling = false;
+    setRuntimeLogs([]); setRuntimeLogError(null); setRuntimeLogLoading(true);
+    async function poll() {
       if (polling || !active) return;
-
       polling = true;
-
       try {
-        const query = new URLSearchParams({
-          serverId: id,
-          after: String(lastId),
-        });
-
-        const response = await fetch(`/api/runtime/logs?${query.toString()}`, {
-          cache: "no-store",
-        });
-
+        const q = new URLSearchParams({ serverId: id, after: String(lastId) });
+        const response = await fetch(`/api/runtime/logs?${q}`, { cache: "no-store" });
         const result = await response.json();
-
-        if (!response.ok) {
-          throw new Error(
-            result.error || "Gagal mengambil log runtime."
-          );
-        }
-
+        if (!response.ok) throw new Error(result.error || "Gagal log");
         if (!active) return;
-
-        const incoming: RuntimeLog[] = Array.isArray(result.logs)
-          ? result.logs
-          : [];
-
-        if (incoming.length > 0) {
-          setRuntimeLogs((previous) => {
-            const existingIds = new Set(previous.map((item) => item.id));
-            const uniqueIncoming = incoming.filter(
-              (item) => !existingIds.has(item.id)
-            );
-
-            return [...previous, ...uniqueIncoming].slice(-1000);
+        const incoming: RuntimeLog[] = Array.isArray(result.logs) ? result.logs : [];
+        if (incoming.length) {
+          setRuntimeLogs((prev) => {
+            const ids = new Set(prev.map((i) => i.id));
+            return [...prev, ...incoming.filter((i) => !ids.has(i.id))].slice(-800);
           });
-
-          const numericIds = incoming
-            .map((item) => Number(item.id))
-            .filter((value) => Number.isSafeInteger(value) && value > 0);
-
-          if (numericIds.length > 0) {
-            lastId = Math.max(lastId, ...numericIds);
-          }
+          const nums = incoming.map((i) => Number(i.id)).filter((v) => Number.isSafeInteger(v) && v > 0);
+          if (nums.length) lastId = Math.max(lastId, ...nums);
         }
-
-        const returnedLastId = Number(result.lastId);
-
-        if (
-          Number.isSafeInteger(returnedLastId) &&
-          returnedLastId > lastId
-        ) {
-          lastId = returnedLastId;
-        }
-
+        if (Number.isSafeInteger(Number(result.lastId)) && Number(result.lastId) > lastId) lastId = Number(result.lastId);
         setRuntimeLogError(null);
-      } catch (error) {
-        if (active) {
-          setRuntimeLogError(
-            error instanceof Error
-              ? error.message
-              : "Gagal mengambil log runtime."
-          );
-        }
+      } catch (e) {
+        if (active) setRuntimeLogError(e instanceof Error ? e.message : "Gagal log");
       } finally {
-        if (active) {
-          setRuntimeLogLoading(false);
-        }
-
+        if (active) setRuntimeLogLoading(false);
         polling = false;
       }
     }
-
-    void pollRuntimeLogs();
-
-    const timer = window.setInterval(() => {
-      void pollRuntimeLogs();
-    }, 3000);
-
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 2500);
+    return () => { active = false; window.clearInterval(timer); };
   }, [id]);
 
-  async function setStatus(status: string) {
-    if (!server) return;
-
-    await supabase
-      .from("servers")
-      .update({
-        status,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", server.id);
-
-    setServer({ ...server, status });
-  }
+  useEffect(() => {
+    consoleEnd.current?.scrollIntoView({ behavior: "smooth" });
+  }, [runtimeLogs.length]);
 
   async function runtimeAction(action: "start" | "stop") {
     if (!server) return;
-
     try {
-      addLog(
-        action === "start"
-          ? "Mengirim permintaan start ke GitHub Actions..."
-          : "Mengirim permintaan stop..."
-      );
-
+      addLog(action === "start" ? "Start → GitHub Actions..." : "Stop...");
       const response = await fetch(`/api/runtime/${action}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ serverId: server.id }),
       });
-
       const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(result.error || "Permintaan runtime gagal");
-      }
-
-      addLog(
-        result.message ||
-          (action === "start"
-            ? "Runtime dijadwalkan."
-            : "Runtime dihentikan.")
-      );
-
-      if (result.runUrl) {
-        setRunUrl(result.runUrl);
-        addLog(`GitHub Actions: ${result.runUrl}`);
-      }
-
+      if (!response.ok) throw new Error(result.error || "Gagal");
+      addLog(result.message || "OK");
+      if (result.runUrl) { setRunUrl(result.runUrl); addLog(result.runUrl); }
       await load();
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Terjadi kesalahan";
-
-      addLog("ERROR: " + message);
-      alert(message);
+    } catch (e) {
+      const m = e instanceof Error ? e.message : "Error";
+      addLog("ERROR: " + m);
+      alert(m);
     }
   }
 
-  async function handleStart() {
-    await runtimeAction("start");
-  }
-
-  async function handleStop() {
-    await runtimeAction("stop");
-  }
-
   async function handleRestart() {
-    await handleStop();
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    await handleStart();
+    await runtimeAction("stop");
+    await new Promise((r) => setTimeout(r, 1200));
+    await runtimeAction("start");
   }
 
   async function saveStartup() {
     if (!server) return;
+    const { error } = await supabase.from("servers").update({ startup_command: startup }).eq("id", server.id);
+    if (error) alert(error.message);
+    else { addLog("Startup saved: " + startup); setServer({ ...server, startup_command: startup }); }
+  }
 
-    const { error } = await supabase
-      .from("servers")
-      .update({ startup_command: startup })
-      .eq("id", server.id);
+  async function saveSettings() {
+    if (!server) return;
+    const { error } = await supabase.from("servers").update({
+      memory_mb: mem, disk_mb: disk, cpu_percent: cpu, updated_at: new Date().toISOString(),
+    }).eq("id", server.id);
+    if (error) alert(error.message);
+    else { addLog("Settings saved"); await load(); }
+  }
 
-    if (error) {
-      alert(error.message);
-    } else {
-      addLog("Startup saved: " + startup);
-      setServer({ ...server, startup_command: startup });
+  function filesInPath() {
+    const prefix = currentPath === "/" ? "/" : currentPath.replace(/\/?$/, "/");
+    return files.filter((f) => {
+      if (currentPath === "/") {
+        const rest = f.path.replace(/^\//, "");
+        return !rest.includes("/") || (f.is_directory && rest.split("/").length === 1);
+      }
+      if (!f.path.startsWith(prefix) && f.path !== currentPath.replace(/\/$/, "")) return false;
+      const rel = f.path.slice(prefix.length);
+      return rel && !rel.includes("/");
+    });
+  }
+
+  // Also show virtual folders from nested paths
+  function virtualFolders(): string[] {
+    const prefix = currentPath === "/" ? "/" : currentPath.replace(/\/?$/, "/");
+    const set = new Set<string>();
+    for (const f of files) {
+      if (!f.path.startsWith(prefix === "/" ? "/" : prefix) && prefix !== "/") continue;
+      const rel = f.path.replace(/^\//, "");
+      const base = currentPath === "/" ? rel : rel.slice(prefix.replace(/^\//, "").length);
+      const parts = base.split("/").filter(Boolean);
+      if (parts.length > 1) set.add(parts[0]);
     }
+    return Array.from(set);
   }
 
   async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-
     if (!file || !server) return;
-
-    if (file.size > 20 * 1024 * 1024) {
-      alert("Maksimal 20 MB");
-      return;
-    }
-
+    if (file.size > 20 * 1024 * 1024) { alert("Maks 20 MB"); return; }
     setUploading(true);
-    addLog(
-      `Uploading ${file.name} (${(file.size / 1024).toFixed(1)} KB)...`
-    );
-
+    const rel = (currentPath === "/" ? "" : currentPath.replace(/^\//, "").replace(/\/?$/, "/")) + file.name;
+    const storagePath = `${server.id}/${rel}`;
+    const displayPath = "/" + rel;
+    addLog(`Upload ${displayPath}...`);
     try {
-      const storagePath = `${server.id}/${file.name}`;
-
-      const { error: upErr } = await supabase.storage
-        .from("server-files")
-        .upload(storagePath, file, { upsert: true });
-
-      if (upErr) {
-        addLog("Upload gagal: " + upErr.message);
-        alert("Upload gagal: " + upErr.message);
-        return;
-      }
-
-      const { error: metadataError } = await supabase
-        .from("server_files")
-        .upsert(
-          {
-            server_id: server.id,
-            path: "/" + file.name,
-            name: file.name,
-            is_directory: false,
-            size_bytes: file.size,
-            storage_path: storagePath,
-          },
-          { onConflict: "server_id,path" }
-        );
-
-      if (metadataError) {
-        addLog("Metadata upload gagal: " + metadataError.message);
-        alert("File terunggah, tetapi metadata gagal: " + metadataError.message);
-        return;
-      }
-
-      addLog(`Uploaded: ${file.name}`);
+      const { error: upErr } = await supabase.storage.from("server-files").upload(storagePath, file, { upsert: true });
+      if (upErr) { addLog("Upload gagal: " + upErr.message); alert(upErr.message); return; }
+      const { error: metaErr } = await supabase.from("server_files").upsert({
+        server_id: server.id, path: displayPath, name: file.name, is_directory: false,
+        size_bytes: file.size, storage_path: storagePath,
+      }, { onConflict: "server_id,path" });
+      if (metaErr) { addLog("Metadata gagal: " + metaErr.message); return; }
+      addLog("Uploaded: " + displayPath);
       await load();
     } finally {
       setUploading(false);
@@ -383,504 +242,300 @@ export default function ServerDetailPage({
 
   async function handleDownload(file: FileRow) {
     if (!server) return;
-
     const storagePath = file.storage_path || `${server.id}/${file.name}`;
-
-    const { data, error } = await supabase.storage
-      .from("server-files")
-      .download(storagePath);
-
-    if (error || !data) {
-      alert("Download gagal: " + (error?.message || "no data"));
-      return;
-    }
-
+    const { data, error } = await supabase.storage.from("server-files").download(storagePath);
+    if (error || !data) { alert("Download gagal"); return; }
     const url = URL.createObjectURL(data);
     const a = document.createElement("a");
-
-    a.href = url;
-    a.download = file.name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-
+    a.href = url; a.download = file.name; document.body.appendChild(a); a.click(); a.remove();
     URL.revokeObjectURL(url);
-    addLog(`Downloaded: ${file.name}`);
+    addLog("Downloaded: " + file.name);
   }
 
   async function handleExtract(file: FileRow) {
-    if (!server) return;
-
-    if (!file.name.toLowerCase().endsWith(".zip")) {
-      alert("Hanya file .zip yang bisa di-extract");
-      return;
-    }
-
-    setMenuOpen(null);
-    addLog(`Extracting ${file.name}...`);
-
+    if (!server || !file.name.toLowerCase().endsWith(".zip")) { alert("Hanya .zip"); return; }
+    addLog(`Extract ${file.name}...`);
     const storagePath = file.storage_path || `${server.id}/${file.name}`;
-
-    const { data, error } = await supabase.storage
-      .from("server-files")
-      .download(storagePath);
-
-    if (error || !data) {
-      addLog("Extract gagal download: " + (error?.message || ""));
-      return;
-    }
-
+    const { data, error } = await supabase.storage.from("server-files").download(storagePath);
+    if (error || !data) { addLog("Extract gagal"); return; }
     try {
       const zip = await JSZip.loadAsync(data);
-      const entries = Object.keys(zip.files);
-
-      let count = 0;
-      let totalBytes = 0;
-
-      const maxFiles = 500;
-      const maxTotalBytes = 100 * 1024 * 1024;
-
-      if (entries.length > maxFiles) {
-        throw new Error("ZIP terlalu banyak entry (maksimal 500).");
-      }
-
-      for (const entryName of entries) {
+      let count = 0, totalBytes = 0;
+      const baseDir = currentPath === "/" ? "" : currentPath.replace(/^\//, "").replace(/\/?$/, "/");
+      for (const entryName of Object.keys(zip.files)) {
         const entry = zip.files[entryName];
-
         if (entry.dir) continue;
-
-        const relativePath = entryName
-          .replace(/\\/g, "/")
-          .replace(/^\/+/, "");
-
+        const relativePath = (baseDir + entryName.replace(/\\/g, "/").replace(/^\/+/, "")).replace(/^\/+/, "");
         const parts = relativePath.split("/");
-
-        if (
-          !relativePath ||
-          relativePath.includes("\0") ||
-          /^[A-Za-z]:/.test(relativePath) ||
-          parts.some(
-            (part) => !part || part === "." || part === ".."
-          )
-        ) {
-          throw new Error(`Path ZIP tidak aman: ${entryName}`);
-        }
-
+        if (!relativePath || parts.some((p) => !p || p === "." || p === "..")) throw new Error("Path tidak aman: " + entryName);
         const content = await entry.async("blob");
-
         totalBytes += content.size;
-
-        if (
-          content.size > 20 * 1024 * 1024 ||
-          totalBytes > maxTotalBytes
-        ) {
-          throw new Error(
-            "ZIP melewati batas 20 MB per file atau 100 MB total."
-          );
-        }
-
-        const extractedStoragePath = `${server.id}/${relativePath}`;
-        const displayName = parts[parts.length - 1];
-
-        const { error: uploadError } = await supabase.storage
-          .from("server-files")
-          .upload(extractedStoragePath, content, { upsert: true });
-
-        if (uploadError) {
-          throw new Error(
-            `Upload ${relativePath} gagal: ${uploadError.message}`
-          );
-        }
-
-        const { error: metadataError } = await supabase
-          .from("server_files")
-          .upsert(
-            {
-              server_id: server.id,
-              path: "/" + relativePath,
-              name: displayName,
-              is_directory: false,
-              size_bytes: content.size,
-              storage_path: extractedStoragePath,
-            },
-            { onConflict: "server_id,path" }
-          );
-
-        if (metadataError) {
-          throw new Error(
-            `Metadata ${relativePath} gagal: ${metadataError.message}`
-          );
-        }
-
+        if (content.size > 20 * 1024 * 1024 || totalBytes > 100 * 1024 * 1024) throw new Error("ZIP terlalu besar");
+        const extractedStorage = `${server.id}/${relativePath}`;
+        const { error: uErr } = await supabase.storage.from("server-files").upload(extractedStorage, content, { upsert: true });
+        if (uErr) throw new Error(uErr.message);
+        await supabase.from("server_files").upsert({
+          server_id: server.id, path: "/" + relativePath, name: parts[parts.length - 1],
+          is_directory: false, size_bytes: content.size, storage_path: extractedStorage,
+        }, { onConflict: "server_id,path" });
         count++;
       }
-
-      addLog(
-        `Extract selesai: ${count} file; struktur folder dipertahankan.`
-      );
-
+      addLog(`Extract selesai: ${count} file (struktur folder dipertahankan di path saat ini)`);
       await load();
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "Terjadi kesalahan";
-
-      addLog("Extract error: " + message);
-      alert("Extract error: " + message);
+      const m = err instanceof Error ? err.message : "Error";
+      addLog("Extract error: " + m);
+      alert(m);
     }
   }
 
   async function handleDeleteFile(file: FileRow) {
     if (!server || !confirm(`Hapus ${file.name}?`)) return;
-
-    setMenuOpen(null);
-
     const storagePath = file.storage_path || `${server.id}/${file.name}`;
-
-    const { error: storageError } = await supabase.storage
-      .from("server-files")
-      .remove([storagePath]);
-
-    if (storageError) {
-      alert("Gagal menghapus file: " + storageError.message);
-      return;
-    }
-
-    let deleteQuery = supabase.from("server_files").delete();
-
-    if (file.id) {
-      deleteQuery = deleteQuery.eq("id", file.id);
-    } else {
-      deleteQuery = deleteQuery
-        .eq("server_id", server.id)
-        .eq("name", file.name);
-    }
-
-    const { error: metadataError } = await deleteQuery;
-
-    if (metadataError) {
-      alert("File dihapus dari storage, tetapi metadata gagal dihapus: " + metadataError.message);
-      return;
-    }
-
-    addLog(`Deleted: ${file.name}`);
+    await supabase.storage.from("server-files").remove([storagePath]);
+    let q = supabase.from("server_files").delete();
+    if (file.id) q = q.eq("id", file.id);
+    else q = q.eq("server_id", server.id).eq("path", file.path);
+    await q;
+    addLog("Deleted: " + file.name);
     await load();
   }
 
-  if (loading || !server) {
-    return (
-      <div className="min-h-screen flex items-center justify-center text-panel-muted">
-        Memuat server...
-      </div>
-    );
+  async function handleMove(file: FileRow) {
+    if (!server) return;
+    const dest = prompt("Pindah ke path (contoh: /folder/nama.ext)", file.path);
+    if (!dest || dest === file.path) return;
+    const clean = dest.startsWith("/") ? dest : "/" + dest;
+    const newName = clean.split("/").filter(Boolean).pop() || file.name;
+    const rel = clean.replace(/^\//, "");
+    const newStorage = `${server.id}/${rel}`;
+    // download + reupload
+    const oldStorage = file.storage_path || `${server.id}/${file.name}`;
+    const { data, error } = await supabase.storage.from("server-files").download(oldStorage);
+    if (error || !data) { alert("Gagal baca file lama"); return; }
+    const { error: up } = await supabase.storage.from("server-files").upload(newStorage, data, { upsert: true });
+    if (up) { alert(up.message); return; }
+    await supabase.storage.from("server-files").remove([oldStorage]);
+    await supabase.from("server_files").delete().eq("server_id", server.id).eq("path", file.path);
+    await supabase.from("server_files").upsert({
+      server_id: server.id, path: clean, name: newName, is_directory: false,
+      size_bytes: file.size_bytes, storage_path: newStorage,
+    }, { onConflict: "server_id,path" });
+    addLog(`Moved ${file.path} → ${clean}`);
+    await load();
   }
 
-  const isOnline =
-    server.status === "online" ||
-    server.status === "starting" ||
-    server.status === "queued";
+  function sendCommand(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cmd.trim()) return;
+    addLog(`$ ${cmd}`);
+    // Catatan: stdin ke proses GHA tidak tersedia dari browser.
+    // Command dicatat di activity log panel. Untuk stdin nyata butuh runner khusus.
+    setRuntimeLogs((prev) => [
+      ...prev,
+      { id: Date.now(), log_level: "info", message: `[panel] command submitted: ${cmd}`, created_at: new Date().toISOString() },
+    ]);
+    setCmd("");
+  }
+
+  if (loading || !server) {
+    return <div className="min-h-screen flex items-center justify-center text-panel-muted">Memuat server...</div>;
+  }
+
+  const isOnline = ["online", "starting", "queued"].includes(server.status);
+  const usedDisk = Math.round(files.reduce((a, f) => a + (f.size_bytes || 0), 0) / (1024 * 1024));
+  const tabs: Tab[] = ["console", "files", "startup", "settings", "network", "backups", "activity"];
 
   function logColor(level: string) {
     switch (level.toLowerCase()) {
-      case "error":
-      case "fatal":
-        return "text-red-400";
-      case "warning":
-      case "warn":
-        return "text-yellow-300";
-      case "debug":
-        return "text-panel-muted";
-      default:
-        return "text-green-400/90";
+      case "error": case "fatal": return "text-red-400";
+      case "warning": case "warn": return "text-yellow-300";
+      case "debug": return "text-panel-muted";
+      default: return "text-green-400/90";
     }
   }
 
   return (
     <div className="min-h-screen flex flex-col bg-panel-bg text-white">
-      <header className="bg-panel-card border-b border-panel-border px-4 py-3 flex items-center justify-between gap-3">
+      <header className="bg-panel-card border-b-3 border-panel-border px-4 py-3 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <Link
-            href="/dashboard/servers"
-            className="text-panel-muted hover:text-white text-sm shrink-0"
-          >
-            ← Servers
-          </Link>
-
-          <span className="font-medium truncate">{server.name}</span>
-
-          <span
-            className={`text-xs px-2 py-0.5 rounded-full shrink-0 ${
-              server.status === "online"
-                ? "bg-green-500/20 text-green-400"
-                : server.status === "starting"
-                ? "bg-yellow-500/20 text-yellow-400"
-                : "bg-panel-border text-panel-muted"
-            }`}
-          >
+          <Link href="/dashboard/servers" className="text-panel-muted hover:text-white text-sm font-semibold shrink-0">← Servers</Link>
+          <span className="font-black truncate">{server.name}</span>
+          <span className={`text-xs font-bold px-2 py-0.5 rounded-full border-2 shrink-0 ${
+            isOnline ? "bg-green-500/20 text-green-400 border-green-500/40" : "bg-panel-border text-panel-muted border-panel-border"
+          }`}>
+            {isOnline && <span className="inline-block w-1.5 h-1.5 rounded-full bg-green-400 mr-1.5 pulse-dot" />}
             {server.status}
           </span>
         </div>
-
         <div className="flex gap-2 shrink-0">
-          <button
-            onClick={handleStart}
-            disabled={isOnline}
-            className="bg-green-600 hover:bg-green-500 disabled:opacity-40 text-white text-xs font-medium px-3 py-1.5 rounded-lg"
-          >
-            Start
-          </button>
-
-          <button
-            onClick={handleRestart}
-            className="bg-yellow-600 hover:bg-yellow-500 text-white text-xs font-medium px-3 py-1.5 rounded-lg"
-          >
-            Restart
-          </button>
-
-          <button
-            onClick={handleStop}
-            disabled={server.status === "offline"}
-            className="bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white text-xs font-medium px-3 py-1.5 rounded-lg"
-          >
-            Stop
-          </button>
+          <button onClick={() => runtimeAction("start")} disabled={isOnline} className="neo-btn bg-green-600 text-white text-xs px-3 py-1.5 rounded-lg">Start</button>
+          <button onClick={handleRestart} className="neo-btn bg-yellow-600 text-white text-xs px-3 py-1.5 rounded-lg">Restart</button>
+          <button onClick={() => runtimeAction("stop")} disabled={server.status === "offline"} className="neo-btn bg-red-600 text-white text-xs px-3 py-1.5 rounded-lg">Stop</button>
         </div>
       </header>
 
-      <div className="bg-panel-card border-b border-panel-border px-4 flex gap-1">
-        {(["console", "files", "startup"] as const).map((t) => (
-          <button
-            key={t}
-            onClick={() => setTab(t)}
-            className={`px-4 py-2.5 text-sm capitalize ${
-              tab === t
-                ? "text-panel-accent border-b-2 border-panel-accent"
-                : "text-panel-muted hover:text-white"
-            }`}
-          >
-            {t}
-          </button>
+      {/* Resource gauges */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 border-b border-panel-border">
+        <Gauge label="CPU alloc" value={isOnline ? Math.min(cpu, Math.round(cpu * 0.35)) : 0} max={cpu} unit="%" color="text-blue-400" />
+        <Gauge label="Memory" value={isOnline ? Math.min(mem, Math.round(mem * 0.4)) : 0} max={mem} unit=" MB" color="text-purple-400" />
+        <Gauge label="Disk used" value={usedDisk} max={disk} unit=" MB" color="text-emerald-400" />
+      </div>
+      <p className="px-4 pb-2 text-[10px] text-panel-muted">CPU/RAM gauge = alokasi + estimasi saat online (GitHub Actions tidak expose metrik proses live). Disk = total file di storage.</p>
+
+      <div className="bg-panel-card border-b border-panel-border px-2 flex gap-0.5 overflow-x-auto">
+        {tabs.map((t) => (
+          <button key={t} onClick={() => setTab(t)} className={`px-3 py-2.5 text-xs font-bold capitalize whitespace-nowrap ${
+            tab === t ? "text-panel-accent border-b-2 border-panel-accent" : "text-panel-muted hover:text-white"
+          }`}>{t}</button>
         ))}
       </div>
 
       <main className="flex-1 p-4 overflow-auto">
         {tab === "console" && (
-          <div className="space-y-4">
-            <div className="bg-black rounded-xl border border-panel-border h-[65vh] overflow-y-auto p-4 font-mono text-xs sm:text-sm">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-3 border-b border-panel-border pb-3">
-                <span className="text-white font-semibold">
-                  Console runtime
-                </span>
-
-                <span className="text-panel-muted">
-                  {runtimeLogLoading
-                    ? "Menghubungkan..."
-                    : runtimeLogError
-                    ? "Koneksi log bermasalah"
-                    : "Polling setiap 3 detik"}
-                </span>
+          <div className="space-y-3">
+            <div className="bg-black rounded-xl border-2 border-panel-border h-[55vh] overflow-y-auto p-3 font-mono text-xs">
+              <div className="flex justify-between mb-2 border-b border-panel-border pb-2 text-panel-muted">
+                <span className="text-white font-bold">Console</span>
+                <span>{runtimeLogLoading ? "Menghubungkan..." : runtimeLogError ? "Error" : "live · 2.5s"}</span>
               </div>
-
-              {runtimeLogError && (
-                <div className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-red-300 break-words">
-                  Gagal mengambil log: {runtimeLogError}
-                  <div className="mt-1 text-xs text-red-200/80">
-                    Pastikan endpoint /api/runtime/logs dan tabel
-                    Supabase runtime_logs sudah tersedia.
-                  </div>
-                </div>
-              )}
-
+              {runtimeLogError && <div className="text-red-300 mb-2">{runtimeLogError}</div>}
               {runtimeLogs.length === 0 && !runtimeLogLoading && !runtimeLogError && (
-                <div className="text-panel-muted py-3">
-                  Belum ada log runtime tersimpan. Tekan Start dan pastikan
-                  workflow GitHub Actions berjalan serta mengirim log ke
-                  Supabase.
-                </div>
+                <div className="text-panel-muted py-4">Belum ada log. Tekan Start.</div>
               )}
-
-              {runtimeLogs.length === 0 && runtimeLogLoading && (
-                <div className="text-panel-muted py-3">
-                  Mengambil log runtime dari Supabase...
+              {runtimeLogs.map((l) => (
+                <div key={l.id} className={`console-line ${logColor(l.log_level)}`}>
+                  <span className="text-panel-muted mr-2">{new Date(l.created_at).toLocaleTimeString("id-ID")}</span>
+                  {l.message}
                 </div>
-              )}
-
-              <div className="space-y-1">
-                {runtimeLogs.map((log) => (
-                  <div
-                    key={log.id}
-                    className={`${logColor(log.log_level)} leading-relaxed break-words whitespace-pre-wrap`}
-                  >
-                    <span className="text-panel-muted select-none">
-                      {log.created_at
-                        ? new Date(log.created_at).toLocaleTimeString("id-ID")
-                        : "--:--:--"}
-                    </span>{" "}
-                    <span className="text-panel-muted">
-                      [{log.log_level.toUpperCase()}]
-                    </span>{" "}
-                    {log.message}
-                  </div>
-                ))}
-              </div>
-
-              {runUrl && (
-                <div className="mt-4 border-t border-panel-border pt-3">
-                  <a
-                    className="text-blue-400 hover:underline"
-                    href={runUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Buka workflow di GitHub Actions ↗
-                  </a>
-                </div>
-              )}
+              ))}
+              <div ref={consoleEnd} />
             </div>
-
-            <details className="bg-panel-card border border-panel-border rounded-xl">
-              <summary className="cursor-pointer px-4 py-3 text-sm text-panel-muted hover:text-white">
-                Aktivitas panel ({logs.length})
-              </summary>
-
-              <div className="border-t border-panel-border p-4 font-mono text-xs sm:text-sm space-y-1 max-h-60 overflow-y-auto">
-                {logs.length === 0 ? (
-                  <div className="text-panel-muted">
-                    Belum ada aktivitas panel.
-                  </div>
-                ) : (
-                  logs.map((log, index) => (
-                    <div
-                      key={`${index}-${log}`}
-                      className="text-panel-muted break-words whitespace-pre-wrap"
-                    >
-                      {log}
-                    </div>
-                  ))
-                )}
-              </div>
-            </details>
+            <form onSubmit={sendCommand} className="flex gap-2">
+              <input value={cmd} onChange={(e) => setCmd(e.target.value)} placeholder="Ketik command..." className="flex-1 bg-panel-card border-2 border-panel-border rounded-lg px-3 py-2 text-sm font-mono" />
+              <button type="submit" className="neo-btn bg-panel-accent text-white text-sm px-4 py-2 rounded-lg">Send</button>
+            </form>
+            {runUrl && <a href={runUrl} target="_blank" rel="noreferrer" className="text-xs text-panel-accent underline">Buka GitHub Actions run →</a>}
+            <p className="text-[10px] text-panel-muted">Command dari panel dicatat di log. Stdin langsung ke proses runner belum tersedia di model GitHub Actions.</p>
           </div>
         )}
 
         {tab === "files" && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="bg-panel-accent hover:bg-blue-600 text-white text-sm px-4 py-2 rounded-lg cursor-pointer">
-                {uploading ? "Uploading..." : "Upload File"}
-
-                <input
-                  type="file"
-                  className="hidden"
-                  onChange={handleUpload}
-                  disabled={uploading}
-                  accept=".zip,.js,.ts,.json,.py,.txt,.md,.jar,.yml,.yaml"
-                />
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="text-xs font-mono text-panel-muted flex-1">
+                Path:{" "}
+                <button className="text-panel-accent font-bold" onClick={() => setCurrentPath("/")}>/</button>
+                {currentPath !== "/" && currentPath.split("/").filter(Boolean).map((seg, i, arr) => {
+                  const p = "/" + arr.slice(0, i + 1).join("/");
+                  return <span key={p}> <button className="text-panel-accent" onClick={() => setCurrentPath(p)}>{seg}</button> /</span>;
+                })}
+              </div>
+              <label className="neo-btn bg-panel-accent text-white text-xs px-3 py-1.5 rounded-lg cursor-pointer">
+                {uploading ? "Uploading..." : "Upload"}
+                <input type="file" className="hidden" onChange={handleUpload} disabled={uploading} />
               </label>
-
-              <span className="text-xs text-panel-muted">
-                Max 20 MB · zip bisa di-Extract
-              </span>
             </div>
-
-            {files.length === 0 ? (
-              <div className="bg-panel-card border border-panel-border rounded-xl p-8 text-center text-panel-muted">
-                Belum ada file. Upload zip / package.json / index.js dulu.
-              </div>
-            ) : (
-              <div className="bg-panel-card border border-panel-border rounded-xl divide-y divide-panel-border">
-                {files.map((f) => (
-                  <div
-                    key={f.path + (f.id || "")}
-                    className="flex items-center justify-between px-4 py-3 gap-2"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="text-sm">
-                        {f.name.endsWith(".zip") ? "📦" : "📄"}
-                      </span>
-
-                      <span className="text-sm truncate">{f.name}</span>
-
-                      <span className="text-xs text-panel-muted shrink-0">
-                        {(f.size_bytes / 1024).toFixed(1)} KB
-                      </span>
-                    </div>
-
-                    <div className="relative shrink-0">
-                      <button
-                        onClick={() =>
-                          setMenuOpen(menuOpen === f.name ? null : f.name)
-                        }
-                        className="text-panel-muted hover:text-white px-2 py-1 text-lg leading-none"
-                      >
-                        ⋯
-                      </button>
-
-                      {menuOpen === f.name && (
-                        <div className="absolute right-0 top-8 z-20 bg-panel-card border border-panel-border rounded-lg shadow-xl py-1 min-w-[140px]">
-                          <button
-                            onClick={() => {
-                              setMenuOpen(null);
-                              void handleDownload(f);
-                            }}
-                            className="block w-full text-left px-3 py-2 text-sm hover:bg-panel-border/50"
-                          >
-                            Download
-                          </button>
-
-                          {f.name.toLowerCase().endsWith(".zip") && (
-                            <button
-                              onClick={() => void handleExtract(f)}
-                              className="block w-full text-left px-3 py-2 text-sm hover:bg-panel-border/50"
-                            >
-                              Extract / Unarchive
-                            </button>
-                          )}
-
-                          <button
-                            onClick={() => void handleDeleteFile(f)}
-                            className="block w-full text-left px-3 py-2 text-sm text-red-400 hover:bg-panel-border/50"
-                          >
-                            Hapus
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+            <div className="neo-card overflow-hidden">
+              <table className="w-full text-sm">
+                <thead className="bg-panel-bg text-panel-muted text-xs uppercase">
+                  <tr><th className="text-left p-3">Name</th><th className="text-right p-3">Size</th><th className="text-right p-3">Actions</th></tr>
+                </thead>
+                <tbody>
+                  {currentPath !== "/" && (
+                    <tr className="border-t border-panel-border hover:bg-panel-bg/50">
+                      <td className="p-3" colSpan={3}>
+                        <button className="text-panel-accent font-semibold" onClick={() => {
+                          const parts = currentPath.split("/").filter(Boolean);
+                          parts.pop();
+                          setCurrentPath(parts.length ? "/" + parts.join("/") : "/");
+                        }}>../</button>
+                      </td>
+                    </tr>
+                  )}
+                  {virtualFolders().map((folder) => (
+                    <tr key={"v-" + folder} className="border-t border-panel-border hover:bg-panel-bg/50">
+                      <td className="p-3 font-semibold">
+                        <button onClick={() => setCurrentPath((currentPath === "/" ? "/" : currentPath.replace(/\/?$/, "/")) + folder)} className="text-yellow-300">📁 {folder}</button>
+                      </td>
+                      <td className="p-3 text-right text-panel-muted">—</td>
+                      <td className="p-3" />
+                    </tr>
+                  ))}
+                  {filesInPath().map((f) => (
+                    <tr key={f.path} className="border-t border-panel-border hover:bg-panel-bg/50">
+                      <td className="p-3 font-medium">{f.is_directory ? "📁 " : "📄 "}{f.name}</td>
+                      <td className="p-3 text-right text-panel-muted text-xs">{f.is_directory ? "—" : `${(f.size_bytes / 1024).toFixed(1)} KB`}</td>
+                      <td className="p-3 text-right space-x-2 text-xs">
+                        {!f.is_directory && (
+                          <>
+                            <button onClick={() => handleDownload(f)} className="text-panel-accent">DL</button>
+                            {f.name.endsWith(".zip") && <button onClick={() => handleExtract(f)} className="text-green-400">Extract</button>}
+                            <button onClick={() => handleMove(f)} className="text-yellow-300">Move</button>
+                            <button onClick={() => handleDeleteFile(f)} className="text-red-400">Del</button>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {filesInPath().length === 0 && virtualFolders().length === 0 && (
+                    <tr><td colSpan={3} className="p-6 text-center text-panel-muted text-sm">Folder kosong</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
         {tab === "startup" && (
-          <div className="max-w-xl space-y-4">
-            <div>
-              <label className="block text-sm text-panel-muted mb-1">
-                Startup Command
-              </label>
+          <div className="neo-card p-5 max-w-2xl space-y-3">
+            <h2 className="font-black">Startup Command</h2>
+            <textarea value={startup} onChange={(e) => setStartup(e.target.value)} rows={4} className="w-full bg-panel-bg border-2 border-panel-border rounded-lg p-3 font-mono text-sm" />
+            <button onClick={saveStartup} className="neo-btn bg-panel-accent text-white text-sm px-4 py-2 rounded-lg">Save</button>
+          </div>
+        )}
 
-              <input
-                value={startup}
-                onChange={(e) => setStartup(e.target.value)}
-                className="w-full bg-panel-bg border border-panel-border rounded-lg px-3 py-2.5 text-sm font-mono focus:outline-none focus:border-panel-accent"
-                placeholder="node index.js"
-              />
+        {tab === "settings" && (
+          <div className="neo-card p-5 max-w-lg space-y-4">
+            <h2 className="font-black">Resource limits (alokasi panel)</h2>
+            <label className="block text-xs font-bold text-panel-muted">Memory (MB)
+              <input type="number" value={mem} onChange={(e) => setMem(Number(e.target.value))} className="w-full mt-1 bg-panel-bg border-2 border-panel-border rounded-lg px-3 py-2 text-sm" />
+            </label>
+            <label className="block text-xs font-bold text-panel-muted">Disk (MB)
+              <input type="number" value={disk} onChange={(e) => setDisk(Number(e.target.value))} className="w-full mt-1 bg-panel-bg border-2 border-panel-border rounded-lg px-3 py-2 text-sm" />
+            </label>
+            <label className="block text-xs font-bold text-panel-muted">CPU (%)
+              <input type="number" value={cpu} onChange={(e) => setCpu(Number(e.target.value))} className="w-full mt-1 bg-panel-bg border-2 border-panel-border rounded-lg px-3 py-2 text-sm" />
+            </label>
+            <button onClick={saveSettings} className="neo-btn bg-panel-accent text-white text-sm px-4 py-2 rounded-lg">Save settings</button>
+          </div>
+        )}
 
-              <p className="text-xs text-panel-muted mt-2">
-                Contoh: node index.js · npm start · python main.py
-              </p>
+        {tab === "network" && (
+          <div className="neo-card p-5 max-w-lg">
+            <h2 className="font-black mb-2">Network</h2>
+            <p className="text-sm text-panel-muted">GitHub Actions runner memakai IP dinamis GitHub. Tidak ada port publish tetap seperti Wings. Untuk bot (Discord/Telegram) outbound sudah cukup. Bind port inbound publik tidak tersedia di model ini.</p>
+          </div>
+        )}
+
+        {tab === "backups" && (
+          <div className="neo-card p-5 max-w-lg">
+            <h2 className="font-black mb-2">Backups</h2>
+            <p className="text-sm text-panel-muted mb-3">File server sudah tersimpan di Supabase Storage. Download ZIP manual dari tab Files, atau andalkan sync otomatis tiap cycle runtime.</p>
+            <p className="text-xs text-panel-muted">Snapshot terjadwal penuh bisa ditambah nanti lewat job terpisah.</p>
+          </div>
+        )}
+
+        {tab === "activity" && (
+          <div className="neo-card p-4">
+            <h2 className="font-black mb-3">Activity (panel)</h2>
+            <div className="font-mono text-xs space-y-1 max-h-[50vh] overflow-y-auto">
+              {logs.length === 0 && <div className="text-panel-muted">Belum ada aktivitas panel.</div>}
+              {logs.map((l, i) => <div key={i} className="text-panel-muted">{l}</div>)}
             </div>
-
-            <button
-              onClick={saveStartup}
-              className="bg-panel-accent hover:bg-blue-600 text-white text-sm px-4 py-2 rounded-lg"
-            >
-              Simpan Startup
-            </button>
           </div>
         )}
       </main>
     </div>
   );
 }
-
