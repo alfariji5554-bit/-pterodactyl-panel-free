@@ -33,7 +33,7 @@ export async function POST(request: Request) {
       }),
     });
     await context.supabase.from("servers").update({ status: "starting", updated_at: new Date().toISOString() }).eq("id", server.id).eq("owner_id", context.user!.id);
-    return Response.json({ ok: true, status: "starting", message: "Runtime dikirim ke GitHub Actions. Ini runtime sementara, bukan proses 24/7." });
+    return Response.json({ ok: true, status: "starting", message: "Runtime dikirim ke GitHub Actions. Rantai restart otomatis aktif selama status server tidak stopped." });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Gagal memulai runtime.";
     return Response.json({ error: message }, { status: 502 });
