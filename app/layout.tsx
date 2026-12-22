@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Pterodactyl Panel Free",
-  description: "Panel manajemen server gratis – Netlify + Supabase",
+  description: "Lightweight game/bot panel powered by Supabase + GitHub Actions",
 };
 
 export default function RootLayout({
@@ -13,9 +13,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="id">
-      <body className="min-h-screen bg-panel-bg text-panel-text antialiased">
-        {children}
-      </body>
+      <body className="antialiased">{children}</body>
     </html>
   );
 }
