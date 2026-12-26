@@ -36,7 +36,7 @@ export async function githubRequest(path: string, init: RequestInit = {}) {
       Accept: "application/vnd.github+json",
       Authorization: `Bearer ${config.token}`,
       "X-GitHub-Api-Version": "2022-11-28",
-      "Content-Type": "application/json",
+      ...(init.body ? { "Content-Type": "application/json" } : {}),
       ...(init.headers as Record<string, string> | undefined),
     },
     cache: "no-store",
@@ -45,6 +45,12 @@ export async function githubRequest(path: string, init: RequestInit = {}) {
     const body = await response.text();
     throw new Error(`GitHub API (${response.status}): ${body.slice(0, 500)}`);
   }
-  if (response.status === 204) return null;
-  return response.json();
+  if (response.status === 204 || response.status === 202) return null;
+  const text = await response.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
