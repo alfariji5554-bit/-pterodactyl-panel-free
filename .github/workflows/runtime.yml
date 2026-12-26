@@ -24,7 +24,7 @@ permissions:
 
 concurrency:
   group: runtime-${{ inputs.server_id }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   fetch-files:
@@ -64,8 +64,7 @@ jobs:
             const rows = await response.json();
             if (!rows.length) throw new Error("Server tidak ditemukan di Supabase.");
             const status = String(rows[0].status || "").toLowerCase();
-            const stopped = ["stopped", "stopping", "suspended", "deleted", "offline"].includes(status);
-            // offline dari panel stop = jangan jalan; starting/online/queued = jalan
+            // stopped/stopping/suspended/deleted = JANGAN jalan (stop manual)
             const should = !["stopped", "stopping", "suspended", "deleted"].includes(status);
             require("fs").appendFileSync(process.env.GITHUB_OUTPUT, `should_run=${should ? "true" : "false"}\n`);
             console.log(`Status server: ${status} | should_run=${should}`);
@@ -154,7 +153,6 @@ jobs:
     needs: fetch-files
     if: needs.fetch-files.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    # GitHub-hosted max job time = 6 hours (360). 10 jam tidak tersedia di free tier.
     timeout-minutes: 360
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -296,7 +294,7 @@ jobs:
           }).then((r) => console.log("status online", r.status)).catch(console.error);
           NODE
 
-      - name: Run bot and restart after exit
+      - name: Run bot + stop watcher (exit on manual stop)
         working-directory: ${{ steps.locate.outputs.app_dir }}
         env:
           ENV_FILE: ${{ steps.envfile.outputs.env_file }}
@@ -306,7 +304,43 @@ jobs:
         run: |
           set -uo pipefail
           if [[ -z "${STARTUP_COMMAND:-}" ]]; then echo "startup_command kosong."; exit 1; fi
+
+          # Stop watcher: every 20s check Supabase. If stopped → kill children + exit 0 (no continuation restart intent)
+          STOP_FLAG="/tmp/runtime-stop-${SERVER_ID}"
+          rm -f "$STOP_FLAG"
+          (
+            while true; do
+              sleep 20
+              STATUS=$(node -e '
+                const base = process.env.SUPABASE_URL.replace(/\/+$/, "");
+                const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+                const sid = process.env.SERVER_ID;
+                fetch(base + "/rest/v1/servers?select=status&id=eq." + sid + "&limit=1", {
+                  headers: { apikey: key, Authorization: "Bearer " + key },
+                }).then(r => r.json()).then(rows => {
+                  const s = String((rows[0] && rows[0].status) || "").toLowerCase();
+                  process.stdout.write(s);
+                }).catch(() => process.stdout.write("unknown"));
+              ' 2>/dev/null || echo "unknown")
+              echo "[watcher] status=$STATUS"
+              if [[ "$STATUS" == "stopped" || "$STATUS" == "stopping" || "$STATUS" == "suspended" || "$STATUS" == "deleted" ]]; then
+                echo "[watcher] STOP MANUAL terdeteksi — menghentikan proses."
+                touch "$STOP_FLAG"
+                # kill process group of main shell children
+                pkill -TERM -P $$ 2>/dev/null || true
+                exit 0
+              fi
+            done
+          ) &
+          WATCH_PID=$!
+
+          EXIT_CODE=0
           while true; do
+            if [[ -f "$STOP_FLAG" ]]; then
+              echo "Stop flag set — keluar bersih tanpa restart loop."
+              EXIT_CODE=0
+              break
+            fi
             echo "Memulai: $SERVER_NAME | $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             if [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]]; then
               npx --yes dotenv-cli -e "$ENV_FILE" -- bash -c 'bash -lc "$STARTUP_COMMAND" 2>&1 | node "$LOGGER_PATH"; exit "${PIPESTATUS[0]}"'
@@ -315,9 +349,21 @@ jobs:
               bash -lc "$STARTUP_COMMAND" 2>&1 | node "$LOGGER_PATH"
               STATUS=${PIPESTATUS[0]}
             fi
-            echo "Proses berhenti kode $STATUS. Restart 8 detik."
+            if [[ -f "$STOP_FLAG" ]]; then
+              echo "Stop selama proses — keluar."
+              EXIT_CODE=0
+              break
+            fi
+            echo "Proses berhenti kode $STATUS. Restart 8 detik (kecuali stop manual)."
             sleep 8
+            if [[ -f "$STOP_FLAG" ]]; then
+              EXIT_CODE=0
+              break
+            fi
           done
+
+          kill "$WATCH_PID" 2>/dev/null || true
+          exit $EXIT_CODE
 
       - name: Stop periodic file sync
         if: always() && steps.sync.outputs.pid != ''
@@ -335,7 +381,36 @@ jobs:
         shell: bash
         run: node sync-runtime-files.js || true
 
-  # Setelah execute selesai (timeout 6 jam / cancel / error) → langsung cycle berikutnya
+      - name: Mark offline if stopped
+        if: always()
+        shell: bash
+        run: |
+          node <<'NODE'
+          const base = process.env.SUPABASE_URL.replace(/\/+$/, "");
+          const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+          const sid = process.env.SERVER_ID;
+          async function main() {
+            const params = new URLSearchParams({ select: "status", id: `eq.${sid}`, limit: "1" });
+            const res = await fetch(`${base}/rest/v1/servers?${params}`, {
+              headers: { apikey: key, Authorization: `Bearer ${key}` },
+            });
+            const rows = await res.json();
+            const status = String((rows[0] && rows[0].status) || "").toLowerCase();
+            if (["stopped", "stopping", "suspended", "deleted"].includes(status)) {
+              console.log("Keep status:", status);
+              return;
+            }
+            // timeout natural / crash: set offline (continuation may set starting again)
+            await fetch(`${base}/rest/v1/servers?id=eq.${sid}`, {
+              method: "PATCH",
+              headers: { apikey: key, Authorization: `Bearer ${key}`, "Content-Type": "application/json", Prefer: "return=minimal" },
+              body: JSON.stringify({ status: "offline", updated_at: new Date().toISOString() }),
+            });
+            console.log("Marked offline (job ended, not manual stop)");
+          }
+          main().catch(console.error);
+          NODE
+
   schedule-continuation:
     name: Chain next runtime cycle
     needs: [fetch-files, execute]
@@ -352,7 +427,7 @@ jobs:
       REPOSITORY: ${{ github.repository }}
       WORKFLOW_REF: ${{ github.ref_name }}
     steps:
-      - name: Brief pause then redispatch
+      - name: Brief pause then redispatch only if not stopped
         shell: bash
         run: |
           set -euo pipefail
@@ -371,11 +446,12 @@ jobs:
             const rows = await check.json();
             if (!rows.length) { console.log("Server tidak ditemukan; skip."); return; }
             const status = String(rows[0].status || "").toLowerCase();
+            // STOP MANUAL / suspended → JANGAN dispatch
             if (["stopped", "stopping", "suspended", "deleted"].includes(status)) {
-              console.log(`Status ${status}; cycle berikutnya dibatalkan.`);
+              console.log(`Status ${status}; cycle berikutnya DIBATALKAN (stop manual).`);
               return;
             }
-            // set starting supaya UI konsisten
+            // Timeout 6 jam / offline → lanjut
             await fetch(`${base}/rest/v1/servers?id=eq.${sid}`, {
               method: "PATCH",
               headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, "Content-Type": "application/json", Prefer: "return=minimal" },
@@ -406,7 +482,7 @@ jobs:
               const t = await response.text();
               throw new Error(`Dispatch gagal HTTP ${response.status}: ${t.slice(0, 400)}`);
             }
-            console.log("Cycle berikutnya berhasil di-dispatch.");
+            console.log("Cycle berikutnya berhasil di-dispatch (timeout/crash recovery).");
           }
           main().catch((e) => { console.error(e.message); process.exit(1); });
           NODE
