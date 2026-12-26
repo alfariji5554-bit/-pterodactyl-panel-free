@@ -9,21 +9,26 @@ const config: Config = {
     extend: {
       colors: {
         panel: {
-          bg: "#0b0b0f",
-          card: "#12121a",
-          border: "#2a2a35",
-          accent: "#3b82f6",
-          accent2: "#22c55e",
-          danger: "#ef4444",
-          warn: "#eab308",
-          text: "#f4f4f5",
-          muted: "#a1a1aa",
+          bg: "#090A10",
+          bg2: "#11131C",
+          surface: "#191B28",
+          elevated: "#222433",
+          border: "#414253",
+          text: "#F4F4F7",
+          muted: "#A4A6B8",
+          accent: "#9560ED",
+          success: "#24C77A",
+          danger: "#E64B58",
+          warn: "#E6B64B",
+          // aliases used by older pages
+          card: "#191B28",
+          accent2: "#24C77A",
         },
       },
       boxShadow: {
-        neo: "4px 4px 0 0 #000",
+        neo: "3px 3px 0 0 #000",
         "neo-sm": "2px 2px 0 0 #000",
-        "neo-lg": "6px 6px 0 0 #000",
+        "neo-lg": "5px 5px 0 0 #000",
       },
       borderWidth: {
         3: "3px",
